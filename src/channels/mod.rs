@@ -4629,7 +4629,8 @@ fn collect_configured_channels(
                             .with_transcription(config.transcription.clone())
                             .with_tts(config.tts.clone())
                             .with_dm_mention_patterns(wa.dm_mention_patterns.clone())
-                            .with_group_mention_patterns(wa.group_mention_patterns.clone()),
+                            .with_group_mention_patterns(wa.group_mention_patterns.clone())
+                            .with_workspace_dir(config.workspace_dir.clone()),
                         ),
                     });
                 } else {
