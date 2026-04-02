@@ -96,6 +96,8 @@ pub struct WhatsAppWebChannel {
     /// When non-empty, only group messages matching at least one pattern are
     /// processed; matched fragments are stripped from the forwarded content.
     group_mention_patterns: Arc<Vec<regex::Regex>>,
+    /// Directory for saving downloaded media files (images, videos, documents).
+    workspace_dir: Option<std::path::PathBuf>,
 }
 
 impl WhatsAppWebChannel {
@@ -159,6 +161,7 @@ impl WhatsAppWebChannel {
             voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             dm_mention_patterns: Arc::new(Vec::new()),
             group_mention_patterns: Arc::new(Vec::new()),
+            workspace_dir: None,
         }
     }
 
@@ -210,6 +213,13 @@ impl WhatsAppWebChannel {
         self.group_mention_patterns = Arc::new(
             super::whatsapp::WhatsAppChannel::compile_mention_patterns(&patterns),
         );
+        self
+    }
+
+    /// Set workspace directory for saving downloaded media files.
+    #[cfg(feature = "whatsapp-web")]
+    pub fn with_workspace_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.workspace_dir = Some(dir);
         self
     }
 
@@ -464,6 +474,117 @@ impl WhatsAppWebChannel {
                 None
             }
         }
+    }
+
+    /// Download incoming media (image/video/document) and return a `[KIND:path]` marker string.
+    ///
+    /// Returns `None` if the message contains no downloadable media or if workspace_dir
+    /// is not configured.
+    #[cfg(feature = "whatsapp-web")]
+    async fn try_download_incoming_media(
+        client: &wa_rs::Client,
+        msg: &wa_rs_proto::whatsapp::Message,
+        workspace_dir: Option<&std::path::Path>,
+    ) -> Option<String> {
+        use wa_rs::download::Downloadable;
+
+        let workspace = workspace_dir.or_else(|| {
+            tracing::debug!("WhatsApp Web: workspace_dir not set, skipping media download");
+            None
+        })?;
+
+        let save_dir = workspace.join("whatsapp_files");
+        if let Err(e) = tokio::fs::create_dir_all(&save_dir).await {
+            tracing::warn!("WhatsApp Web: failed to create whatsapp_files dir: {e}");
+            return None;
+        }
+
+        // Try each media type in order of likelihood.
+        if let Some(ref img) = msg.image_message {
+            let data = match client.download(img.as_ref() as &dyn Downloadable).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!("WhatsApp Web: failed to download image: {e}");
+                    return None;
+                }
+            };
+            let ext = mime_ext(img.mimetype.as_deref().unwrap_or("image/jpeg"));
+            let filename = format!(
+                "img_{}.{ext}",
+                chrono::Utc::now().format("%Y%m%d_%H%M%S")
+            );
+            let path = save_dir.join(&filename);
+            if let Err(e) = tokio::fs::write(&path, &data).await {
+                tracing::warn!("WhatsApp Web: failed to save image: {e}");
+                return None;
+            }
+            tracing::info!("WhatsApp Web: saved incoming image ({} bytes) to {}", data.len(), path.display());
+            return Some(format!("[IMAGE:{}]", path.display()));
+        }
+
+        if let Some(ref vid) = msg.video_message {
+            let data = match client.download(vid.as_ref() as &dyn Downloadable).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!("WhatsApp Web: failed to download video: {e}");
+                    return None;
+                }
+            };
+            let ext = mime_ext(vid.mimetype.as_deref().unwrap_or("video/mp4"));
+            let filename = format!(
+                "vid_{}.{ext}",
+                chrono::Utc::now().format("%Y%m%d_%H%M%S")
+            );
+            let path = save_dir.join(&filename);
+            if let Err(e) = tokio::fs::write(&path, &data).await {
+                tracing::warn!("WhatsApp Web: failed to save video: {e}");
+                return None;
+            }
+            tracing::info!("WhatsApp Web: saved incoming video ({} bytes) to {}", data.len(), path.display());
+            return Some(format!("[VIDEO:{}]", path.display()));
+        }
+
+        if let Some(ref doc) = msg.document_message {
+            let data = match client.download(doc.as_ref() as &dyn Downloadable).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!("WhatsApp Web: failed to download document: {e}");
+                    return None;
+                }
+            };
+            let filename = doc
+                .file_name
+                .clone()
+                .unwrap_or_else(|| {
+                    let ext = mime_ext(doc.mimetype.as_deref().unwrap_or("application/octet-stream"));
+                    format!("doc_{}.{ext}", chrono::Utc::now().format("%Y%m%d_%H%M%S"))
+                });
+            let path = save_dir.join(&filename);
+            if let Err(e) = tokio::fs::write(&path, &data).await {
+                tracing::warn!("WhatsApp Web: failed to save document: {e}");
+                return None;
+            }
+            tracing::info!("WhatsApp Web: saved incoming document ({} bytes) to {}", data.len(), path.display());
+            return Some(format!("[DOCUMENT:{}]", path.display()));
+        }
+
+        // No downloadable media found.
+        None
+    }
+
+    /// Extract the caption field from an incoming media message (image/video/document).
+    #[cfg(feature = "whatsapp-web")]
+    fn extract_media_caption(msg: &wa_rs_proto::whatsapp::Message) -> Option<String> {
+        if let Some(ref img) = msg.image_message {
+            return img.caption.as_ref().filter(|c| !c.trim().is_empty()).cloned();
+        }
+        if let Some(ref vid) = msg.video_message {
+            return vid.caption.as_ref().filter(|c| !c.trim().is_empty()).cloned();
+        }
+        if let Some(ref doc) = msg.document_message {
+            return doc.caption.as_ref().filter(|c| !c.trim().is_empty()).cloned();
+        }
+        None
     }
 
     /// Synthesize text to speech and send as a WhatsApp voice note (static version for spawned tasks).
@@ -884,6 +1005,38 @@ fn mime_from_path(path: &Path) -> &'static str {
     }
 }
 
+/// Derive a file extension from a MIME type string (reverse of `mime_from_path`).
+#[cfg(feature = "whatsapp-web")]
+fn mime_ext(mime: &str) -> &'static str {
+    let lower = mime.to_ascii_lowercase();
+    match lower.as_str() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/3gpp" => "3gp",
+        "video/webm" => "webm",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/m4a" => "m4a",
+        "audio/wav" => "wav",
+        "audio/flac" => "flac",
+        "audio/ogg" | "audio/ogg; codecs=opus" => "ogg",
+        "application/pdf" => "pdf",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/zip" => "zip",
+        _ if lower.starts_with("image/") => "jpg",
+        _ if lower.starts_with("video/") => "mp4",
+        _ if lower.starts_with("audio/") => "ogg",
+        _ => "bin",
+    }
+}
+
 /// Map our attachment kind to the wa-rs `MediaType` used for upload encryption.
 #[cfg(feature = "whatsapp-web")]
 fn wa_media_type(kind: WaAttachmentKind) -> wa_rs_core::download::MediaType {
@@ -1002,18 +1155,76 @@ impl Channel for WhatsAppWebChannel {
             // Fall through to send text normally (voice chat gets BOTH)
         }
 
-        // Send text message
-        let outgoing = wa_rs_proto::whatsapp::Message {
-            conversation: Some(message.content.clone()),
-            ..Default::default()
-        };
+        // Parse [KIND:path] markers from message content and collect attachments.
+        let (cleaned_text, mut marker_attachments) = parse_attachment_markers(&message.content);
 
-        let message_id = client.send_message(to, outgoing).await?;
-        tracing::debug!(
-            "WhatsApp Web: sent text to {} (id: {})",
-            message.recipient,
-            message_id
-        );
+        // Convert SendMessage.attachments (MediaAttachment) to WaAttachments.
+        // These come from the media pipeline (e.g. email channel uses them).
+        // We write each to a temp file so send_wa_attachment can read it.
+        for att in &message.attachments {
+            use super::media_pipeline::MediaKind;
+            let kind = match att.kind() {
+                MediaKind::Image => WaAttachmentKind::Image,
+                MediaKind::Video => WaAttachmentKind::Video,
+                MediaKind::Audio => WaAttachmentKind::Audio,
+                MediaKind::Unknown => WaAttachmentKind::Document,
+            };
+            // Write to a temp file for send_wa_attachment to pick up.
+            let tmp_dir = std::env::temp_dir().join("zeroclaw_wa_uploads");
+            if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
+                tracing::warn!("WhatsApp Web: failed to create temp upload dir: {e}");
+                continue;
+            }
+            let tmp_path = tmp_dir.join(&att.file_name);
+            if let Err(e) = tokio::fs::write(&tmp_path, &att.data).await {
+                tracing::warn!("WhatsApp Web: failed to write temp attachment: {e}");
+                continue;
+            }
+            marker_attachments.push(WaAttachment {
+                kind,
+                target: tmp_path.to_string_lossy().to_string(),
+            });
+        }
+
+        // Send each attachment as a native WhatsApp media message.
+        for att in &marker_attachments {
+            if let Err(e) = Self::send_wa_attachment(&client, &to, att).await {
+                tracing::warn!(
+                    kind = ?att.kind,
+                    target = %att.target,
+                    "WhatsApp Web: failed to send attachment: {e}"
+                );
+            }
+        }
+
+        // Send remaining text (if any) as a text message.
+        if !cleaned_text.is_empty() {
+            let outgoing = wa_rs_proto::whatsapp::Message {
+                conversation: Some(cleaned_text),
+                ..Default::default()
+            };
+
+            let message_id = client.send_message(to, outgoing).await?;
+            tracing::debug!(
+                "WhatsApp Web: sent text to {} (id: {})",
+                message.recipient,
+                message_id
+            );
+        } else if marker_attachments.is_empty() {
+            // No attachments and no text — send original content as text.
+            let outgoing = wa_rs_proto::whatsapp::Message {
+                conversation: Some(message.content.clone()),
+                ..Default::default()
+            };
+
+            let message_id = client.send_message(to, outgoing).await?;
+            tracing::debug!(
+                "WhatsApp Web: sent text to {} (id: {})",
+                message.recipient,
+                message_id
+            );
+        }
+
         Ok(())
     }
 
@@ -1091,6 +1302,7 @@ impl Channel for WhatsAppWebChannel {
             let bot_phone_clone = self.bot_phone.clone();
             let wa_dm_mention_patterns = self.dm_mention_patterns.clone();
             let wa_group_mention_patterns = self.group_mention_patterns.clone();
+            let wa_workspace_dir = self.workspace_dir.clone();
 
             let mut builder = Bot::builder()
                 .with_backend(backend)
@@ -1116,6 +1328,7 @@ impl Channel for WhatsAppWebChannel {
                     let bot_phone_inner = bot_phone_clone.clone();
                     let wa_dm_mention_patterns = wa_dm_mention_patterns.clone();
                     let wa_group_mention_patterns = wa_group_mention_patterns.clone();
+                    let wa_workspace_dir = wa_workspace_dir.clone();
                     async move {
                         match event {
                             Event::Message(msg, info) => {
@@ -1252,8 +1465,27 @@ impl Channel for WhatsAppWebChannel {
                                     if let Ok(mut vs) = voice_chats.lock() {
                                         vs.remove(&chat);
                                     }
-                                    let text = msg.text_content().unwrap_or("");
-                                    text.trim().to_string()
+
+                                    // Try to download incoming media (image/video/document).
+                                    let media_content = Self::try_download_incoming_media(
+                                        &client,
+                                        &msg,
+                                        wa_workspace_dir.as_deref(),
+                                    )
+                                    .await;
+
+                                    if let Some(media_text) = media_content {
+                                        // Append any caption from the media message.
+                                        let caption = Self::extract_media_caption(&msg);
+                                        if let Some(cap) = caption {
+                                            format!("{media_text}\n\n{cap}")
+                                        } else {
+                                            media_text
+                                        }
+                                    } else {
+                                        let text = msg.text_content().unwrap_or("");
+                                        text.trim().to_string()
+                                    }
                                 };
 
                                 tracing::info!(
@@ -2177,5 +2409,74 @@ mod tests {
             mime_from_path(std::path::Path::new("/tmp/e.xyz")),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn mime_ext_returns_correct_extensions() {
+        assert_eq!(mime_ext("image/png"), "png");
+        assert_eq!(mime_ext("image/jpeg"), "jpg");
+        assert_eq!(mime_ext("video/mp4"), "mp4");
+        assert_eq!(mime_ext("audio/ogg; codecs=opus"), "ogg");
+        assert_eq!(mime_ext("application/pdf"), "pdf");
+        assert_eq!(mime_ext("application/vnd.openxmlformats-officedocument.wordprocessingml.document"), "docx");
+        // Fallback for unknown subtypes
+        assert_eq!(mime_ext("image/tiff"), "jpg");
+        assert_eq!(mime_ext("video/x-matroska"), "mp4");
+        assert_eq!(mime_ext("audio/aac"), "ogg");
+        assert_eq!(mime_ext("application/octet-stream"), "bin");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn parse_attachment_markers_extracts_video_and_audio() {
+        let msg = "Check [VIDEO:/tmp/clip.mp4] and [AUDIO:/tmp/song.mp3]";
+        let (cleaned, attachments) = parse_attachment_markers(msg);
+
+        assert_eq!(cleaned, "Check  and");
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].kind, WaAttachmentKind::Video);
+        assert_eq!(attachments[0].target, "/tmp/clip.mp4");
+        assert_eq!(attachments[1].kind, WaAttachmentKind::Audio);
+        assert_eq!(attachments[1].target, "/tmp/song.mp3");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn parse_attachment_markers_photo_alias() {
+        let msg = "[PHOTO:/tmp/pic.jpg]";
+        let (cleaned, attachments) = parse_attachment_markers(msg);
+
+        assert_eq!(cleaned, "");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].kind, WaAttachmentKind::Image);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn parse_attachment_markers_file_alias() {
+        let msg = "[FILE:/tmp/data.csv]";
+        let (_, attachments) = parse_attachment_markers(msg);
+
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].kind, WaAttachmentKind::Document);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn with_workspace_dir_sets_field() {
+        let ch = make_channel()
+            .with_workspace_dir(std::path::PathBuf::from("/tmp/test_workspace"));
+        assert_eq!(
+            ch.workspace_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/test_workspace"))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn with_workspace_dir_default_is_none() {
+        let ch = make_channel();
+        assert!(ch.workspace_dir.is_none());
     }
 }
